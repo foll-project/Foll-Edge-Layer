@@ -1,341 +1,304 @@
-import os
 from fastapi import FastAPI, HTTPException, BackgroundTasks
+from pydantic import BaseModel
 from datetime import datetime
 import random
 import asyncio
 import json
+import os
 import paho.mqtt.client as mqtt
-from location_service import LocationService
 
-# 1. IMPORTAR TU IA
-from logic import FallDetector
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 app = FastAPI(title="Foll Device Simulator + MQTT", version="2.0.0")
 
-# 2. INICIALIZAR EL DETECTOR GLOBALMENTE
-# Al arrancar la app, el TFLite se carga en memoria y se queda listo
-detector = FallDetector(model_path="foll_cnn_v1.tflite", meta_path="foll_preprocessing.json")
-
-FALL_TYPES = [
-    {"id": 1, "name": "FRONTAL", "description": "Impacto frontal, probable lesión de cabeza/torax.", "severity_level": 1},
-    {"id": 2, "name": "LATERAL", "description": "Caída lateral, posible fractura de cadera o costillas.", "severity_level": 2},
-    {"id": 3, "name": "UNKNOWN", "description": "Tipo de caída no determinado por el modelo IA.", "severity_level": 2},
-    {"id": 4, "name": "BACKWARD", "description": "Caída hacia atrás, riesgo de lesión cervical o cabeza.", "severity_level": 1},
+# --- 1. POOL DE UBICACIONES REALES (Lima, Perú) ---
+REAL_LOCATIONS = [
+    {"name": "Surco (Cerca a UPC Monterrico)", "lat": -12.1041, "lng": -76.9631},
+    {"name": "Miraflores (Parque Kennedy)", "lat": -12.1213, "lng": -77.0296},
+    {"name": "San Borja (Cerca a La Rambla)", "lat": -12.0833, "lng": -76.9961},
+    {"name": "Jesús María (Hospital Rebagliati)", "lat": -12.0728, "lng": -77.0411},
+    {"name": "La Molina (Molicentro)", "lat": -12.0714, "lng": -76.9175}
 ]
 
-def get_random_fall_type():
-    return random.choice(FALL_TYPES)
+# --- 2. ESTADO EN MEMORIA (Simulando la BD) ---
+devices_state = {
+    1001: {
+        "device_id": 1001,
+        "battery_level": 90,
+        "is_charging": False,
+        "location": REAL_LOCATIONS[0],
+        "is_active": True
+    },
+    1002: {
+        "device_id": 1002,
+        "battery_level": 50,
+        "is_charging": True, # Este está cargando
+        "location": REAL_LOCATIONS[1],
+        "is_active": True
+    },
+ 
+}
 
-DEV_MODE = os.getenv("FOLL_DEV_MODE", "false").lower() in ("1", "true", "yes")
+# -------------------------------------------------------------------------->>
 
-BROKER_IP = os.getenv("MQTT_BROKER_HOST", "127.0.0.1")
-MQTT_PORT_BACK = int(os.getenv("MQTT_BACK_PORT", "1884"))
-mqtt_back = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, "Foll_Edge_To_Back")
+# --- CONFIGURACIÓN MQTT (Edge → broker local o Azure) ---
+MQTT_BROKER = os.getenv("MQTT_BROKER", "34.132.235.73")
+MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
+MQTT_USERNAME = os.getenv("MQTT_USERNAME", "").strip()
+MQTT_PASSWORD = os.getenv("MQTT_PASSWORD", "")
 
-MQTT_PORT_IOT = int(os.getenv("MQTT_IOT_PORT", "1884"))
-mqtt_iot = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, "Foll_Edge_Listener")
 
-IOT_TOPIC_PREFIX = "iot/dispositivo_foll/"
+def _create_mqtt_client() -> mqtt.Client:
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, "Foll_Sim_Cinturones")
+    if MQTT_USERNAME:
+        client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD or None)
+    return client
 
-devices_state = {}
-edge_location = {"lat": 0.0, "lng": 0.0, "address": ""}
-location_service: LocationService | None = None
+
+mqtt_client = _create_mqtt_client()
 state_lock = asyncio.Lock()
 
 
-def refresh_device_location(device_id: int) -> dict:
-    """Obtiene ubicación actual (Google) y la guarda en el estado del dispositivo."""
-    global edge_location
-
-    if location_service is None:
-        return ensure_device(device_id)
-
-    ubicacion = location_service.update_edge_location()
-    edge_location = {
-        "lat": ubicacion["latitude"],
-        "lng": ubicacion["longitude"],
-        "address": ubicacion["address"],
-    }
-
-    state = ensure_device(device_id)
-    state["location"] = {"lat": edge_location["lat"], "lng": edge_location["lng"]}
-    state["address"] = edge_location["address"]
-    return state
+def connect_mqtt() -> None:
+    mqtt_client.connect(MQTT_BROKER, MQTT_PORT)
+    mqtt_client.loop_start()
+    auth_hint = f" (user={MQTT_USERNAME})" if MQTT_USERNAME else " (sin auth)"
+    print(f"Conectado al broker MQTT {MQTT_BROKER}:{MQTT_PORT}{auth_hint}")
 
 
-def parse_iot_device_id(topic: str) -> int | None:
-    """Extrae device_id de iot/dispositivo_foll/{id}/..."""
-    if not topic.startswith(IOT_TOPIC_PREFIX):
-        return None
-    parts = topic.split("/")
-    if len(parts) < 4:
-        return None
-    try:
-        return int(parts[2])
-    except ValueError:
-        return None
+def disconnect_mqtt() -> None:
+    mqtt_client.loop_stop()
+    mqtt_client.disconnect()
 
+# -------------------------------------------------------------------------->>
 
-def parse_foll_device_id(topic: str) -> int | None:
-    """Extrae device_id de foll/devices/{id}/..."""
-    parts = topic.split("/")
-    if len(parts) < 3 or parts[0] != "foll" or parts[1] != "devices":
-        return None
-    try:
-        return int(parts[2])
-    except ValueError:
-        return None
+# --- 3. MODELOS DE RESPUESTA ---
+class HeartbeatResponse(BaseModel):
+    device_id: int
+    battery_level: int
+    is_charging: bool
+    latitude: float
+    longitude: float
+    timestamp: str
 
-
-def ensure_device(device_id: int) -> dict:
-    if device_id not in devices_state:
-        devices_state[device_id] = {
-            "battery_level": 100,
-            "is_charging": False,
-            "location": {"lat": edge_location["lat"], "lng": edge_location["lng"]},
-            "address": edge_location.get("address", ""),
-            "is_active": True,
-            "is_falling": False,
-            "last_seen": None,
-        }
-        print(f"📱 Dispositivo registrado en Edge: {device_id}")
-    return devices_state[device_id]
-
-def publish_mqtt_iot(topic: str, data: dict):
-    payload = json.dumps(data)
-    mqtt_iot.publish(topic, payload, qos=1)
-    print(f"🔊 MQTT PUBLISH (Hacia IoT) -> {topic} | Data: {payload}")
+# --- 4. LÓGICA DE ACTUALIZACIÓN DE ESTADO ---
 
 def publish_mqtt(topic: str, data: dict):
+    """Auxiliar para mandar el JSON al broker."""
     payload = json.dumps(data)
-    mqtt_back.publish(topic, payload, qos=1)
-    print(f"📡 MQTT PUBLISH (Back) -> {topic} | Data: {payload}")
+    mqtt_client.publish(topic, payload, qos=1)
+    print(f"MQTT PUBLISH -> {topic} | Data: {payload}")
 
+def update_device_physics(device_id: int):
+    device = devices_state[device_id]
 
-def reset_fall_alert(device_id: int, source: str, *, notify_backend: bool = False, timestamp: str | None = None) -> bool:
-    """Resetea is_falling en Edge y apaga el buzzer del ESP32."""
-    state = devices_state.get(device_id)
-    if not state or not state.get("is_falling"):
-        print(f"⚠️ [Edge] Reset ignorado: no hay caída activa (dispositivo {device_id}, origen={source})")
-        return False
-
-    state["is_falling"] = False
-    print(f"🟢 [Edge] Caída cerrada ({source}, dispositivo {device_id}). Reseteando estado IA.")
-
-    publish_mqtt_iot(f"iot/dispositivo_foll/{device_id}/comandos", {"accion": "cancelar_caida"})
-
-    if notify_backend:
-        ts = timestamp or datetime.utcnow().isoformat() + "Z"
-        back_payload = {
-            "device_id": device_id,
-            "timestamp": ts,
-            "reason": "USER_BUTTON_PRESSED",
-        }
-        publish_mqtt(f"foll/devices/{device_id}/fall-cancelled", back_payload)
-
-    return True
-
-
-def handle_user_cancel(device_id: int, timestamp: str | None = None) -> bool:
-    """Cierra la alerta activa iniciada por el botón del ESP32."""
-    return reset_fall_alert(device_id, "botón ESP32", notify_backend=True, timestamp=timestamp)
-
-
-def handle_incident_closed_from_backend(device_id: int, payload: dict) -> None:
-    """El cuidador cerró el incidente desde la web; el backend ya persistió el cierre."""
-    status = payload.get("status", "Unknown")
-    reason = payload.get("cancellation_reason") or payload.get("reason")
-    source = f"backend ({status}" + (f", {reason})" if reason else ")")
-    reset_fall_alert(device_id, source, notify_backend=False)
-
-
-def on_message_back(client, userdata, msg):
-    topic = msg.topic
-    if not topic.endswith("/incident-closed"):
+    if not device.get("is_active", True):
         return
-
-    try:
-        payload = json.loads(msg.payload.decode())
-        device_id = parse_foll_device_id(topic) or payload.get("device_id")
-        if device_id is None:
-            print(f"⚠️ incident-closed sin device_id: {topic}")
-            return
-        device_id = int(device_id)
-        ensure_device(device_id)
-        handle_incident_closed_from_backend(device_id, payload)
-    except Exception as e:
-        print(f"⚠️ Error procesando incident-closed: {e}")
-
-
-# --- CALLBACK PRINCIPAL MQTT ---
-def on_message_iot(client, userdata, msg):
-    topic = msg.topic
-
-    # CASO 1: ventana binaria de acelerómetro (ID en el tópico)
-    if topic.endswith("/ventana"):
-        device_id = parse_iot_device_id(topic)
-        if device_id is None:
-            print(f"⚠️ Tópico ventana sin device_id válido: {topic}")
-            return
-
-        state = ensure_device(device_id)
-        print(f"\n📥 [MQTT] Dispositivo {device_id} — {len(msg.payload)} bytes de acelerómetro.")
-
-        resultado = detector.process(msg.payload)
-
-        if not resultado["ok"]:
-            return
-
-        is_fall = resultado["is_fall"]
-        proba = resultado["proba"]
-        print(f"🧠 [IA] Dispositivo {device_id} -> Caída: {is_fall} | Probabilidad: {proba:.4f}")
-
-        if is_fall:
-            if state.get("is_falling"):
-                print(f"⏸️ [Edge] Caída ya activa (dispositivo {device_id}), ignorando duplicado.")
-                return
-
-            state["is_falling"] = True
-
-            state = refresh_device_location(device_id)
-
-            publish_mqtt_iot(f"iot/dispositivo_foll/{device_id}/comandos", {"accion": "caida"})
-
-            fall_type = get_random_fall_type()
-            fall_payload = {
-                "device_id": device_id,
-                "is_fall": True,
-                "ai_confidence_score": round(proba, 4),
-                "latitude": state["location"]["lat"],
-                "longitude": state["location"]["lng"],
-                "address": state.get("address", ""),
-                "is_cancelled_by_user": False,
-                "timestamp": datetime.utcnow().isoformat() + "Z",
-                "fall_type_id": fall_type["id"],
-            }
-            publish_mqtt(f"foll/devices/{device_id}/fall-detected", fall_payload)
-            print(f"🚨 ¡ALERTA DISPARADA (dispositivo {device_id}) HACIA EL BACKEND! 🚨")
-
-        return
-
-    # CASO 2: mensajes JSON (telemetría, power, cancel)
-    try:
-        payload = json.loads(msg.payload.decode())
-        device_id = parse_iot_device_id(topic) or parse_foll_device_id(topic)
-        payload_device_id = payload.get("device_id")
-
-        if payload_device_id is not None and device_id is not None:
-            if int(payload_device_id) != device_id:
-                print(f"⚠️ device_id inconsistente: tópico={device_id}, payload={payload_device_id}")
-                return
-            device_id = int(payload_device_id)
-        elif device_id is None and payload_device_id is not None:
-            device_id = int(payload_device_id)
-        elif device_id is None:
-            print(f"⚠️ Mensaje JSON sin device_id identificable: {topic}")
-            return
-
-        ensure_device(device_id)
-
-        if topic.endswith("/telemetria"):
-            devices_state[device_id]["battery_level"] = payload.get("bateria", devices_state[device_id]["battery_level"])
-            devices_state[device_id]["is_charging"] = payload.get("is_charging", False)
-            devices_state[device_id]["last_seen"] = datetime.utcnow()
-
-        elif topic.endswith("/power"):
-            devices_state[device_id]["is_active"] = payload.get("is_active", False)
-            publish_mqtt(f"foll/devices/{device_id}/power", payload)
-
-        elif topic.endswith("/cancelar"):
-            if payload.get("is_cancelled_by_user") is True:
-                handle_user_cancel(
-                    device_id,
-                    payload.get("timestamp"),
-                )
-
-    except Exception as e:
-        print(f"⚠️ Error procesando mensaje IoT JSON: {e}")
-
-mqtt_iot.on_message = on_message_iot
+    
+    # Lógica de Batería
+    if device["is_charging"]:
+        # Sube entre 5% y 10% (Carga rápida simulada)
+        device["battery_level"] = min(100, device["battery_level"] + random.randint(5, 10))
+    else:
+        # Baja entre 1% y 3%
+        device["battery_level"] = max(0, device["battery_level"] - random.randint(1, 5))
+    
+    # Lógica de Ubicación (Pequeño movimiento aleatorio para simular GPS real)
+    # Seleccionamos una nueva ubicación del pool a veces o fluctuamos la actual
+    if random.random() > 0.7: # 30% de probabilidad de que se mueva a otro sitio real
+        device["location"] = random.choice(REAL_LOCATIONS)
+    else:
+        # Solo fluctúa un poquito la posición actual
+        device["location"]["lat"] += random.uniform(-0.0001, 0.0001)
+        device["location"]["lng"] += random.uniform(-0.0001, 0.0001)
 
 
-# --- HEARTBEAT LOOP (LIMPIO, SIN LÓGICA DE DETECCIÓN MOCK) ---
 async def heartbeat_loop():
+    """Envía heartbeats de todos los dispositivos cada 10 segundos."""
     while True:
-        for device_id, state in devices_state.items():
-            if not state.get("is_active", False):
-                continue
+        device_ids = list(devices_state.keys())
+        for device_id in device_ids:
+            async with state_lock:
+                if device_id not in devices_state:
+                    continue
 
-            # Ahora el heartbeat SOLO reporta estado. La detección ya ocurrió arriba en el evento MQTT.
-            heartbeat_payload = {
-                "device_id": device_id,
-                "battery_level": state["battery_level"],
-                "is_charging": state["is_charging"],
-                "latitude": state["location"]["lat"],
-                "longitude": state["location"]["lng"],
-                "is_falling": state["is_falling"], # Le avisamos al back si estamos en emergencia
-                "timestamp": datetime.utcnow().isoformat() + "Z"
-            }
-            publish_mqtt(f"foll/devices/{device_id}/heartbeat", heartbeat_payload)
-            # print(f"📡 Heartbeat enviado -> Batería: {state['battery_level']}% | Caída: {state['is_falling']}")
-            
-        await asyncio.sleep(5)
+                state = devices_state[device_id]
+                if not state.get("is_active", True):
+                    continue
 
+                update_device_physics(device_id)
+                state = devices_state[device_id]
 
-@app.post("/simulate/cancel-fall/{device_id}")
-async def cancel_fall(device_id: int):
+                payload = {
+                    "device_id": device_id,
+                    "battery_level": state["battery_level"],
+                    "is_charging": state["is_charging"],
+                    "latitude": state["location"]["lat"],
+                    "longitude": state["location"]["lng"],
+                    "timestamp": datetime.utcnow().isoformat() + "Z"
+                }
+
+            topic = f"foll/devices/{device_id}/heartbeat"
+            publish_mqtt(topic, payload)
+
+        await asyncio.sleep(10)
+
+@app.get("/status")
+def get_all_devices_status():
+    """Mira cómo están los 3 dispositivos en este momento."""
+    return devices_state
+
+@app.post("/simulate/heartbeat/{device_id}", response_model=HeartbeatResponse)
+async def send_heartbeat(device_id: int):
     if device_id not in devices_state:
         raise HTTPException(status_code=404, detail="Device not found")
-
+    
+    # Actualizamos los números antes de enviarlos
     async with state_lock:
         if not devices_state[device_id].get("is_active", True):
             raise HTTPException(status_code=409, detail="Device is powered off")
 
-    if not handle_user_cancel(device_id):
-        raise HTTPException(status_code=409, detail="No active fall alert to cancel")
+        update_device_physics(device_id)
+        state = devices_state[device_id]
+    
+    payload = {
+        "device_id": device_id,
+        "battery_level": state["battery_level"],
+        "is_charging": state["is_charging"],
+        "latitude": state["location"]["lat"],
+        "longitude": state["location"]["lng"],
+        "timestamp": datetime.utcnow().isoformat() + "Z"
+    }
+    
+    # PUBLICAMOS AL TÓPICO DE TELEMETRÍA
+    publish_mqtt(f"foll/devices/{device_id}/heartbeat", payload)
 
-    return {"status": "Alerta cancelada. IA lista para nueva detección."}
+    return payload
+
+@app.post("/simulate/fall/{device_id}")
+async def trigger_fall(device_id: int, confidence: float = 0.98):
+    if device_id not in devices_state:
+        raise HTTPException(status_code=404, detail="Device not found")
+    
+    async with state_lock:
+        if not devices_state[device_id].get("is_active", True):
+            raise HTTPException(status_code=409, detail="Device is powered off")
+        state = devices_state[device_id]
+    # Una caída no suele ocurrir cargando, así que forzamos is_charging=False
+    payload = {
+        "device_id": device_id,
+        "is_fall": True,
+        "ai_confidence_score": confidence,
+        "latitude": state["location"]["lat"],
+        "longitude": state["location"]["lng"],
+        "is_cancelled_by_user": False,
+        "timestamp": datetime.utcnow().isoformat() + "Z"
+    }
+    
+    # PUBLICAMOS AL TÓPICO DE EMERGENCIA
+    publish_mqtt(f"foll/devices/{device_id}/fall-detected", payload)
+    return payload
+
+@app.post("/simulate/toggle-charging/{device_id}")
+async def toggle_charging(device_id: int):
+    """Para que puedas probar qué pasa cuando lo conectan o desconectan."""
+    if device_id not in devices_state:
+        raise HTTPException(status_code=404, detail="Device not found")
+    
+    async with state_lock:
+        if not devices_state[device_id].get("is_active", True):
+            raise HTTPException(status_code=409, detail="Device is powered off")
+
+        devices_state[device_id]["is_charging"] = not devices_state[device_id]["is_charging"]
+        is_charging = devices_state[device_id]["is_charging"]
+
+    
+
+    status = "CARGANDO" if is_charging else "DESCONECTADO"
+    return {"message": f"El dispositivo {device_id} ahora está {status}"}
+
+@app.post("/simulate/power/{device_id}/on")
+async def power_on(device_id: int):
+    if device_id not in devices_state:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    async with state_lock:
+        devices_state[device_id]["is_active"] = True
+
+    publish_mqtt(
+        f"foll/devices/{device_id}/power",
+        {
+            "device_id": device_id,
+            "is_active": True,
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+        },
+    )
+
+    return {"device_id": device_id, "is_active": True}
+
+@app.post("/simulate/power/{device_id}/off")
+async def power_off(device_id: int):
+    if device_id not in devices_state:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    async with state_lock:
+        devices_state[device_id]["is_active"] = False
+
+    publish_mqtt(
+        f"foll/devices/{device_id}/power",
+        {
+            "device_id": device_id,
+            "is_active": False,
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+        },
+    )
+
+    return {"device_id": device_id, "is_active": False}
+
+@app.post("/simulate/charging/{device_id}/{mode}")
+async def set_charging(device_id: int, mode: str):
+    if device_id not in devices_state:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    if mode not in ("on", "off"):
+        raise HTTPException(status_code=400, detail="mode must be 'on' or 'off'")
+
+    async with state_lock:
+        if not devices_state[device_id].get("is_active", True):
+            raise HTTPException(status_code=409, detail="Device is powered off")
+        devices_state[device_id]["is_charging"] = (mode == "on")
+
+    return {"device_id": device_id, "is_charging": (mode == "on")}
+
+@app.post("/simulate/cancel-fall/{device_id}")
+async def cancel_fall(device_id: int):
+    """Simula que el usuario presionó el botón físico para cancelar una caída detectada."""
+    if device_id not in devices_state:
+        raise HTTPException(status_code=404)
+
+    if not devices_state[device_id].get("is_active", True):
+        raise HTTPException(status_code=409, detail="Device is powered off")
+    
+    payload = {
+        "device_id": device_id,
+        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "reason": "USER_BUTTON_PRESSED"
+    }
+    publish_mqtt(f"foll/devices/{device_id}/fall-cancelled", payload)
+    return {"status": "Alerta cancelada enviada"}
 
 
 @app.on_event("startup")
-async def startup_event():
-    global edge_location, location_service
+async def on_startup():
+    connect_mqtt()
+    asyncio.create_task(heartbeat_loop())
+    print("Automatizacion de heartbeats iniciada")
 
-    if DEV_MODE:
-        print("🔧 Modo desarrollo activo (FOLL_DEV_MODE=true). Ubicación hardcodeada.")
-    else:
-        print("🌍 Geolocalización Google activa (FOLL_DEV_MODE=false).")
-
-    location_service = LocationService(dev_mode=DEV_MODE)
-    ubicacion = location_service.update_edge_location()
-
-    edge_location = {
-        "lat": ubicacion["latitude"],
-        "lng": ubicacion["longitude"],
-        "address": ubicacion["address"],
-    }
-    print(f"📍 [Capa Edge] Ubicación de la estación: {ubicacion['address']}")
-
-    mqtt_iot.connect(BROKER_IP, MQTT_PORT_IOT)
-
-    mqtt_iot.subscribe(f"{IOT_TOPIC_PREFIX}+/ventana")
-    mqtt_iot.subscribe(f"{IOT_TOPIC_PREFIX}+/telemetria")
-    mqtt_iot.subscribe("foll/devices/+/power")
-    mqtt_iot.subscribe(f"{IOT_TOPIC_PREFIX}+/cancelar")
-    
-    mqtt_iot.loop_start()
-    
-    mqtt_back.connect(BROKER_IP, MQTT_PORT_BACK)
-    mqtt_back.on_message = on_message_back
-    mqtt_back.subscribe("foll/devices/+/incident-closed")
-    mqtt_back.loop_start()
-    
-    asyncio.create_task(heartbeat_loop()) 
-    print("✅ Capa Edge Real Operativa con TensorFlow Lite activado.")
 
 @app.on_event("shutdown")
-def shutdown_event():
-    mqtt_iot.loop_stop()
-    mqtt_iot.disconnect()
-    mqtt_back.loop_stop()
-    mqtt_back.disconnect()
+def on_shutdown():
+    disconnect_mqtt()
